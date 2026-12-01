@@ -1,0 +1,69 @@
+name: Sync Are-u-ok upstream Release（自动补缺失资产）
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 8 * * *"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y gh jq curl
+
+      - name: Sync releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: AUK9527/Are-u-ok
+          TARGET: ${{ github.repository }}
+        run: |
+          set -e
+          gh release list -R "$UPSTREAM" --json tagName,name,isDraft,isPrerelease | jq -c '.[]' | while read -r r; do
+            TAG=$(echo "$r" | jq -r '.tagName')
+            TITLE=$(echo "$r" | jq -r '.name')
+            DRAFT=$(echo "$r" | jq -r '.isDraft')
+            PRE=$(echo "$r" | jq -r '.isPrerelease')
+            echo "-------- Processing $TAG --------"
+
+            UP_API=$(curl -s -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$UPSTREAM/releases/tags/$TAG")
+            BODY=$(echo "$UP_API" | jq -r '.body')
+
+            if gh release view "$TAG" -R "$TARGET" >/dev/null 2>&1; then
+              echo "✅ $TAG 已存在，对比资产，自动补齐缺失文件"
+              TARGET_API=$(curl -s -H "Authorization: token $GH_TOKEN" "https://api.github.com/repos/$TARGET/releases/tags/$TAG")
+              LOCAL_ASSETS=$(echo "$TARGET_API" | jq -r '.assets[].name')
+            else
+              echo "👉 $TAG 不存在，新建Release"
+              ARGS=("$TAG" --title "$TITLE" --notes "$BODY")
+              [ "$DRAFT" = "true" ] && ARGS+=("--draft")
+              [ "$PRE" = "true" ] && ARGS+=("--prerelease")
+              gh release create "${ARGS[@]}" -R "$TARGET"
+              LOCAL_ASSETS=""
+            fi
+
+            echo "$UP_API" | jq -c '.assets[]' | while read -r a; do
+              NAME=$(echo "$a" | jq -r '.name')
+              DL_URL=$(echo "$a" | jq -r '.browser_download_url')
+              if [ "$DL_URL" = "null" ] || [ -z "$DL_URL" ]; then
+                echo "⚠️ $NAME 无下载链接，跳过"
+                continue
+              fi
+
+              if echo "$LOCAL_ASSETS" | grep -qx "$NAME"; then
+                echo "  ✔ $NAME 已存在，跳过"
+                continue
+              fi
+
+              echo "  📥 缺失文件：$NAME，开始下载上传"
+              curl -L -H "Authorization: token $GH_TOKEN" --retry 3 -o "$NAME" "$DL_URL"
+              gh release upload "$TAG" "$NAME" -R "$TARGET" --clobber
+              rm -f "$NAME"
+              echo "  ✅ $NAME 上传完成"
+            done
+            echo "-------- $TAG 处理完成 --------"
+          done
+          echo "🎉 全部Release同步&补资产完成"
